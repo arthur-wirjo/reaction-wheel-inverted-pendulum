@@ -103,31 +103,34 @@ volatile uint8_t user_btn_pressed = 0; // button is active low on PB9
 uint8_t user_btn_prev = 0;
 
 // === PID & Wheel Damping Gains ===
-volatile float Kp = 0.8f; // to be tuned
+volatile float Kp = 0.9f; // to be tuned
 volatile float Ki = 0.0f; // to be tuned
-volatile float Kd = 0.09f; // to be tuned
-volatile float Kw = 0.0005f; // to be tuned, Wheel velocity damping (Amps per Mech RPM)
+volatile float Kd = 0.1f; // to be tuned
+volatile float Kw = 0.002f; // to be tuned, Wheel velocity damping (Amps per Mech RPM)
 
 volatile float motor_dir = -1.0f; 
 volatile float pid_integral = 0.0f;
 volatile float commanded_current_amps = 0.0f;
 
-#define MAX_CURRENT_AMPS 4.5f
+volatile float Ki_wheel = 0.0000005f;
+volatile float target_offset_deg = 0.0f;
+
+#define MAX_CURRENT_AMPS 5.0f
 #define SAFETY_CUTOFF_DEG 25.0f
-#define MAX_WHEEL_RPM 4000.0f
+#define MAX_WHEEL_RPM 5000.0f
 
 // === Energy-Based Swing-Up Variables ===
 volatile float pendulum_energy = 0.0f; // normalized enrgy: 0.0 = down, 2.0 = upright
-volatile float swing_target_energy = 2.3f; // target energy (~2.0)
-volatile float swing_vel_scale_deg_s = 750.0f; // bottom velocity (deg/s) corresponding to E=2.0
-volatile float K_swing = 11.5f; // swing-up pumping gain
+volatile float swing_target_energy = 2.4f; // target energy (~2.0)
+volatile float swing_vel_scale_deg_s = 780.0f; // bottom velocity (deg/s) corresponding to E=2.0
+volatile float K_swing = 10.0f; // swing-up pumping gain
 volatile float swing_kick_amps = 2.5f; // initial kick current when starting from dead stop
-volatile float Kw_swing = -0.00001f; // gentle wheel centering during swing-up (must be same sign as Kw)
+volatile float Kw_swing = -0.00002f; // gentle wheel centering during swing-up (must be same sign as Kw)
 volatile uint32_t swing_elapsed_ticks = 0; // safety timeout counter for swing-up
 
-#define MAX_SWING_AMPS 6.5f // safety current limit during swing-up pumping
-#define SWING_CAPTURE_DEG 18.0f // switch FSM from SWING-UP to RUNNING within +/- range
-#define SWING_CAPTURE_VEL_DEG_S 250.0f // only catch if angular velocity is managable
+#define MAX_SWING_AMPS 6.0f // safety current limit during swing-up pumping
+#define SWING_CAPTURE_DEG 20.0f // switch FSM from SWING-UP to RUNNING within +/- range
+#define SWING_CAPTURE_VEL_DEG_S 500.0f // only catch if angular velocity is managable
 #define SWING_TIMEOUT_MS 12000 // abort to READY state if swing-up takes longer than 12 seconds
 
 // helper function to check 16-bit even parity from AS5047P
@@ -250,12 +253,14 @@ void StartControlTask(void *argument)
         pid_integral = 0.0f;
         RWIP_state = READY;
         VESC_Set_Current_Amps(0.0f);
+        SEGGER_RTT_WriteString(0, "MAX WHEEL RPM REACHED!!!\r\n");
       }
       else if (RWIP_state == SWING_UP) {
         swing_elapsed_ticks += 5; // 200Hz loop = 5ms
         // check if we reached the upright capture zone
         if ((fabsf(upright_error_deg) < SWING_CAPTURE_DEG) && (fabsf(pendulum_vel_deg_s) < SWING_CAPTURE_VEL_DEG_S)) {
           pid_integral = 0.0f;
+          target_offset_deg = 0.0f;
           RWIP_state = RUNNING; // hand off to PID+Kw controller
         }
         else if (swing_elapsed_ticks > SWING_TIMEOUT_MS) {
@@ -296,7 +301,20 @@ void StartControlTask(void *argument)
           pid_integral = 0.0f;
           RWIP_state = READY;
           VESC_Set_Current_Amps(0.0f);
+          SEGGER_RTT_WriteString(0, "OUTSIDE SAFETY CUTOFF!!!\r\n");
         } else {
+          // slowly shift target_offset_deg until steady-state wheel RPM settles to 0
+          if (fabsf(pendulum_vel_deg_s) < 20.0f) {
+            target_offset_deg += Ki_wheel * vesc_mech_rpm;
+          }
+          if (target_offset_deg > 3.0) {
+            target_offset_deg = 3.0;
+          }
+          if (target_offset_deg < -3.0f) {
+            target_offset_deg = -3.0;
+          }
+          // compute true balance error relative to adapted offset
+          float balance_err_deg = upright_error_deg - target_offset_deg;
           // accumulate integral error with anti-windup
           pid_integral += upright_error_deg * dt_ctrl;
           if (pid_integral > 10.0f) {
@@ -307,7 +325,7 @@ void StartControlTask(void *argument)
           }
 
           // PID Control + Wheel velocity damping
-          float u_pend = motor_dir * ((Kp * upright_error_deg) + 
+          float u_pend = motor_dir * ((Kp * balance_err_deg) + 
                                       (Ki * pid_integral) +
                                       (Kd * pendulum_vel_deg_s));
           float u_amps = u_pend + (Kw * vesc_mech_rpm);
@@ -375,11 +393,13 @@ void StartTelemetryTask(void *argument)
         case READY:
           if (fabsf(upright_error_deg) < 15.0f) { // user holding pendulum near the top
             pid_integral = 0.0f;
+            target_offset_deg = 0.0f;
             RWIP_state = RUNNING;
             SEGGER_RTT_WriteString(0, "Direct Balance -> Running!!!\r\n");
           }  
           else if (fabsf(upright_error_deg) > 150.0f) { // pendulum is hanging near bottom
             swing_elapsed_ticks = 0;
+            target_offset_deg = 0.0f;
             RWIP_state = SWING_UP;
             SEGGER_RTT_WriteString(0, "Starting Energy-Based Swing-UP!!!\r\n");
           }
