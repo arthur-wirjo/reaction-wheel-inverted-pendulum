@@ -65,7 +65,7 @@ volatile uint32_t spi_dma_callback_cnt = 0; // increments at 1000Hz if DMA is he
 
 // === VESC FDCAN Settings and Telemetry Variables ===
 #define VESC_CAN_ID 108
-#define MOTOR_POLE_PAIRS 14
+#define MOTOR_POLE_PAIRS 7
 
 typedef enum {
   CAN_PACKET_SET_DUTY = 0,
@@ -117,7 +117,7 @@ volatile float target_offset_deg = 0.0f;
 
 #define MAX_CURRENT_AMPS 5.0f
 #define SAFETY_CUTOFF_DEG 25.0f
-#define MAX_WHEEL_RPM 5000.0f
+#define MAX_WHEEL_RPM 7000.0f
 
 // === Energy-Based Swing-Up Variables ===
 volatile float pendulum_energy = 0.0f; // normalized enrgy: 0.0 = down, 2.0 = upright
@@ -132,6 +132,18 @@ volatile uint32_t swing_elapsed_ticks = 0; // safety timeout counter for swing-u
 #define SWING_CAPTURE_DEG 20.0f // switch FSM from SWING-UP to RUNNING within +/- range
 #define SWING_CAPTURE_VEL_DEG_S 500.0f // only catch if angular velocity is managable
 #define SWING_TIMEOUT_MS 12000 // abort to READY state if swing-up takes longer than 12 seconds
+
+// === SYSTEM IDENTIFICATION ===
+#define SYSID_WHEEL_TEST 1 // set it to 1 for SysID and 0 for normal operation
+
+#if SYSID_WHEEL_TEST
+volatile uint8_t sysid_activate = 0;
+volatile uint32_t sysid_elapsed_ms = 0;
+#define SYSID_STEP_CURRENT_A 0.8f // constant step current
+#define SYSID_SPINUP_MS 500 // 500ms spin-up phase
+#define SYSID_TOTAL_MS 3000 // 2500ms coast-down phase
+#define SYSID_MAX_SAFE_RPM 7000 // safety cutoff 
+#endif
 
 // helper function to check 16-bit even parity from AS5047P
 static inline uint8_t check_even_parity(uint16_t val) {
@@ -244,7 +256,40 @@ void StartControlTask(void *argument)
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4, GPIO_PIN_RESET);
     // Trigger 16-bit SPI DMA transfer
     HAL_SPI_TransmitReceive_DMA(&hspi1, (uint8_t*)&spi1_tx_buf, (uint8_t*)&spi1_rx_buf, 1);
+    
+    #if SYSID_WHEEL_TEST
+    if (loop_div % 5 == 0) {
+      if (sysid_activate) {
+        float cmd_amps = 0.0f;
+        // constant current spin-up
+        if ((sysid_elapsed_ms < SYSID_SPINUP_MS) && (fabsf(vesc_mech_rpm) < SYSID_MAX_SAFE_RPM)) {
+          cmd_amps = SYSID_STEP_CURRENT_A;
+        } else {
+          cmd_amps = 0.0f;
+        }
+        commanded_current_amps = cmd_amps;
+        VESC_Set_Current_Amps(cmd_amps);
 
+        // log at 100Hz over SEGGER RTT
+        if (sysid_elapsed_ms % 10 == 0) {
+          SEGGER_RTT_printf(0, "%lu,%d,%d,%d\r\n",
+                           sysid_elapsed_ms,
+                           (int)(cmd_amps * 1000.0f),
+                           (int)(vesc_current_amps * 1000.0f),
+                           (int)vesc_mech_rpm);
+        }
+        sysid_elapsed_ms += 5;
+        if (sysid_elapsed_ms >= SYSID_TOTAL_MS) {
+          sysid_activate = 0;
+          VESC_Set_Current_Amps(0.0f);
+          SEGGER_RTT_WriteString(0, "=== SYSID DONE ===\r\n");
+        } 
+      } else {
+        commanded_current_amps = 0.0f;
+        VESC_Set_Current_Amps(0.0f);
+      }
+    }
+    #else
     // Run FSM Control and CAN Output at 200Hz
     if (loop_div % 5 == 0) {
       // Global Wheel Overspeed Safety Check for all active states
@@ -316,7 +361,7 @@ void StartControlTask(void *argument)
           // compute true balance error relative to adapted offset
           float balance_err_deg = upright_error_deg - target_offset_deg;
           // accumulate integral error with anti-windup
-          pid_integral += upright_error_deg * dt_ctrl;
+          pid_integral += balance_err_deg * dt_ctrl;
           if (pid_integral > 10.0f) {
             pid_integral = 10.0f;
           }
@@ -349,6 +394,7 @@ void StartControlTask(void *argument)
         VESC_Set_Current_Amps(0.0f);
       }
     }
+    #endif
     loop_div++; 
   }
   /* USER CODE END StartControlTask */
@@ -370,6 +416,19 @@ void StartTelemetryTask(void *argument)
   /* Infinite loop */
   for(;;)
   {
+    #if SYSID_WHEEL_TEST
+    user_btn_pressed = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_RESET) ? 1 : 0;
+    if (user_btn_pressed && !user_btn_prev && !sysid_activate) {
+      SEGGER_RTT_WriteString(0, "t_ms,cmd_mA,vesc_cur_mA,mech_rpm\r\n");
+      sysid_elapsed_ms = 0;
+      sysid_activate = 1;
+    }
+    user_btn_prev = user_btn_pressed;
+
+    // Green LED ON while recording, Red LED heartbeat
+    HAL_GPIO_WritePin(GPIOD, GPIO_PIN_7, sysid_activate ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    if (loop_cnt % 5 == 0) HAL_GPIO_TogglePin(GPIOD, GPIO_PIN_5);
+    #else
     // Read user button on PB9 (Active low)
     if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_RESET) {
       user_btn_pressed = 1;
@@ -459,7 +518,8 @@ void StartTelemetryTask(void *argument)
                         vesc_rpm,
                         vesc_curr_mA); 
     }
-    
+    #endif
+
     loop_cnt++;
     osDelay(50); // 20Hz loop (50ms)
   }
